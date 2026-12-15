@@ -6,7 +6,7 @@
 // https://mozilla.org/MPL/2.0/.
 
 //! `raptrix-psse-rs` — High-performance PSS/E (`.raw` + `.dyr`) →
-//! Raptrix PowerFlow Interchange v0.14.6 converter.
+//! Raptrix PowerFlow Interchange v0.14.7 converter.
 //!
 //! # Crate layout
 //! * [`models`] — PSS/E data structures.
@@ -60,7 +60,7 @@ use arrow::{
         ListBuilder, MapBuilder, MapFieldNames, StringBuilder, StringDictionaryBuilder,
         StructBuilder, TimestampMicrosecondBuilder, new_null_array,
     },
-    datatypes::{Int32Type, UInt32Type},
+    datatypes::Int32Type,
     record_batch::RecordBatch,
 };
 use chrono::{SecondsFormat, Utc};
@@ -71,11 +71,12 @@ use raptrix_cim_arrow::{
     METADATA_KEY_SOLVED_STATE_PRESENCE, METADATA_KEY_VALIDATION_MODE, RootWriteOptions,
     SCHEMA_VERSION, TABLE_AREAS, TABLE_BRANCHES, TABLE_BUSES, TABLE_BUSES_SOLVED,
     TABLE_COMPUTATIONAL_LOAD_PROFILES, TABLE_CONTINGENCIES, TABLE_DC_CONVERTERS, TABLE_DC_LINES_2W,
-    TABLE_DYNAMICS_MODELS, TABLE_FIXED_SHUNTS, TABLE_GENERATORS, TABLE_GENERATORS_SOLVED,
-    TABLE_INTERFACES, TABLE_LOADS, TABLE_METADATA, TABLE_MULTI_SECTION_LINES, TABLE_OWNERS,
-    TABLE_SCENARIO_CONTEXT, TABLE_SWITCHED_SHUNT_BANKS, TABLE_SWITCHED_SHUNTS,
-    TABLE_SWITCHED_SHUNTS_SOLVED, TABLE_TRANSFORMERS_2W, TABLE_TRANSFORMERS_3W, TABLE_ZONES,
-    UNKNOWN_MODSW_WARNING, build_computational_load_profiles_batch, build_contingencies_batch_full,
+    TABLE_DYNAMICS_MODELS, TABLE_FACTS_DEVICES, TABLE_FIXED_SHUNTS, TABLE_GENERATORS,
+    TABLE_GENERATORS_SOLVED, TABLE_INTERFACES, TABLE_LOADS, TABLE_METADATA,
+    TABLE_MULTI_SECTION_LINES, TABLE_OWNERS, TABLE_SCENARIO_CONTEXT, TABLE_SWITCHED_SHUNT_BANKS,
+    TABLE_SWITCHED_SHUNTS, TABLE_SWITCHED_SHUNTS_SOLVED, TABLE_TRANSFORMERS_2W,
+    TABLE_TRANSFORMERS_3W, TABLE_ZONES, UNKNOWN_MODSW_WARNING,
+    build_computational_load_profiles_batch, build_contingencies_batch_full,
     build_dc_converters_batch, classical_params_struct_fields, empty_dc_converters_batch,
     normalize_tap_control, regulated_bus_id_from_swreg, shunt_control_mode_from_modsw,
     table_schema, tap_limit_unit_from_cod, write_root_rpf_with_metadata,
@@ -296,12 +297,7 @@ pub fn write_psse_to_rpf_with_options(
     );
     table_batches.insert(
         TABLE_BRANCHES,
-        build_branches_batch(
-            &network.branches,
-            &network.facts_devices,
-            &bus_nominal_kv,
-            base_mva,
-        )?,
+        build_branches_batch(&network.branches, &bus_nominal_kv, base_mva)?,
     );
     table_batches.insert(
         TABLE_GENERATORS,
@@ -368,6 +364,13 @@ pub fn write_psse_to_rpf_with_options(
         build_dynamics_models_batch(&network.dyr_models)?
     };
     table_batches.insert(TABLE_DYNAMICS_MODELS, dynamics_batch);
+    let include_facts_devices = !network.facts_devices.is_empty();
+    if include_facts_devices {
+        table_batches.insert(
+            TABLE_FACTS_DEVICES,
+            build_facts_devices_batch(&network.facts_devices, &network.branches)?,
+        );
+    }
     let include_computational_load_profiles = !options.computational_load_profiles.is_empty();
     if include_computational_load_profiles {
         table_batches.insert(
@@ -399,6 +402,7 @@ pub fn write_psse_to_rpf_with_options(
         contingencies_are_stub,
         dynamics_are_stub: network.dyr_models.is_empty(),
         include_solved_state: emit_warm_start_seed,
+        include_facts_devices,
         include_contingency_sequences: false,
         include_computational_load_profiles,
         ..RootWriteOptions::default()
@@ -448,10 +452,9 @@ pub fn write_psse_to_rpf_with_options(
     );
 
     // `write_root_rpf_with_metadata` stamps `raptrix.version` from `raptrix-cim-arrow`
-    // (`SCHEMA_VERSION`, currently v0.14.6) and re-opens the file for `validate_rpf_file`
+    // (`SCHEMA_VERSION`, currently v0.14.7) and re-opens the file for `validate_rpf_file`
     // so every emitted `.rpf` matches the locked root contract before returning.
-    // `include_dc_converters` stays at the RootWriteOptions default (true), which
-    // also stamps `raptrix.features.dc_converters=true`.
+    // `dc_converters` is required table #19 (zero rows allowed; no feature flag).
     write_root_rpf_with_metadata(
         output,
         &table_batches,
@@ -828,14 +831,6 @@ fn enforce_deterministic_slack(network: &mut Network) {
 // ---------------------------------------------------------------------------
 // Helper: empty 0-row table
 // ---------------------------------------------------------------------------
-
-fn null_bool_column(n: usize) -> Arc<dyn arrow::array::Array> {
-    let mut b = BooleanBuilder::with_capacity(n);
-    for _ in 0..n {
-        b.append_null();
-    }
-    Arc::new(b.finish())
-}
 
 /// Emit v0.14.2 tap-control columns via the shared cim-arrow normalizer.
 ///
@@ -1539,17 +1534,31 @@ fn timestamp_micros_from_rfc3339(value: &str) -> i64 {
         .unwrap_or_else(|_| timestamp_micros_now())
 }
 
+fn ensure_switched_shunt_ids(shunts: &mut [models::SwitchedShunt]) {
+    let mut bus_counter: HashMap<u32, u32> = HashMap::new();
+    for shunt in shunts.iter_mut() {
+        let n = {
+            let cnt = bus_counter.entry(shunt.i).or_insert(0);
+            *cnt += 1;
+            *cnt
+        };
+        if shunt.shunt_id.trim().is_empty() {
+            shunt.shunt_id = format!("{}_shunt_{}", shunt.i, n).into_boxed_str();
+        }
+    }
+}
+
 fn derive_switched_shunt_banks(network: &mut Network) {
+    ensure_switched_shunt_ids(&mut network.switched_shunts);
     network.switched_shunt_banks.clear();
-    for (shunt_row_idx, shunt) in network.switched_shunts.iter().enumerate() {
-        let shunt_id = (shunt_row_idx + 1) as i32;
+    for shunt in &network.switched_shunts {
         for (bank_idx, (n_steps, b_mvar)) in shunt.bank_pairs.iter().enumerate() {
             let bank_id = (bank_idx + 1) as i32;
             for step in 1..=(*n_steps as i32) {
                 network
                     .switched_shunt_banks
                     .push(models::SwitchedShuntBank {
-                        shunt_id,
+                        shunt_id: shunt.shunt_id.clone(),
                         bank_id,
                         b_mvar: *b_mvar,
                         status: shunt.stat != 0,
@@ -1879,17 +1888,11 @@ fn build_metadata_batch(
         scenario_tags_arr.append(true);
     }
 
-    // v0.9.0 extended nullable metadata columns — null for typical PSS/E planning exports.
-    let mut hour_ahead_uncertainty_band = Float64Builder::new();
-    hour_ahead_uncertainty_band.append_null();
-    let mut commitment_source = StringBuilder::new();
-    commitment_source.append_null();
+    // v0.9.0 solver diagnostic counters — null for typical PSS/E planning exports.
     let mut solver_q_limit_infeasible_count = Int32Builder::new();
     solver_q_limit_infeasible_count.append_null();
     let mut pv_to_pq_switch_count = Int32Builder::new();
     pv_to_pq_switch_count.append_null();
-    let mut real_time_discovery = BooleanBuilder::new();
-    real_time_discovery.append_null();
 
     // v0.9.5: optional declarative shunt control mode (planning exports default to planning_full).
     let mut default_shunt_control_mode = StringDictionaryBuilder::<Int32Type>::new();
@@ -1910,7 +1913,7 @@ fn build_metadata_batch(
         .clone();
     let computational_load_mode_col = new_null_array(&computational_load_mode_type, 1);
 
-    let mut columns: Vec<arrow::array::ArrayRef> = vec![
+    let columns: Vec<arrow::array::ArrayRef> = vec![
         Arc::new(base_mva),
         Arc::new(frequency_hz),
         Arc::new(source_format.finish()),
@@ -1944,27 +1947,12 @@ fn build_metadata_batch(
         Arc::new(BooleanArray::from(vec![has_multi_terminal_dc_value])),
         Arc::new(study_purpose_arr.finish()),
         Arc::new(scenario_tags_arr.finish()),
-        // v0.9.0 columns
-        Arc::new(hour_ahead_uncertainty_band.finish()),
-        Arc::new(commitment_source.finish()),
+        // v0.9.0 solver counters
         Arc::new(solver_q_limit_infeasible_count.finish()),
         Arc::new(pv_to_pq_switch_count.finish()),
-        Arc::new(real_time_discovery.finish()),
         Arc::new(default_shunt_control_mode.finish()),
         computational_load_mode_col,
     ];
-
-    // Additive nullable metadata columns beyond the columns built above
-    // (v0.12.3 baseline-provenance fields and any future additions) are
-    // emitted as single-row nulls: planning exports never populate them.
-    for field in schema.fields().iter().skip(columns.len()) {
-        debug_assert!(
-            field.is_nullable(),
-            "unbuilt metadata column '{}' must be nullable",
-            field.name()
-        );
-        columns.push(new_null_array(field.data_type(), 1));
-    }
 
     RecordBatch::try_new(schema, columns).context("building metadata batch")
 }
@@ -2024,19 +2012,9 @@ fn build_bus_aggregates(network: &Network) -> HashMap<u32, BusAggregate> {
         }
     }
 
-    for branch in &network.branches {
-        if branch.st == 0 {
-            continue;
-        }
-        if let Some(agg) = agg_by_bus.get_mut(&branch.i) {
-            agg.g_shunt += branch.gi / base_mva;
-            agg.b_shunt += branch.bi / base_mva;
-        }
-        if let Some(agg) = agg_by_bus.get_mut(&branch.j) {
-            agg.g_shunt += branch.gj / base_mva;
-            agg.b_shunt += branch.bj / base_mva;
-        }
-    }
+    // RPF v0.14.7 Option A: buses.g_shunt / b_shunt are strictly bus-attached
+    // shunts (inline GL/BL + fixed shunts). Branch-end GI/BI/GJ/BJ stay
+    // exclusively on `branches.g_from/b_from/g_to/b_to` in native per-unit.
 
     for load in &network.loads {
         if load.status == 0 {
@@ -2341,7 +2319,6 @@ fn resolve_transformer_2w_mrid(
 
 fn build_branches_batch(
     branches: &[models::Branch],
-    facts_devices: &[models::FactsDeviceRaw],
     bus_nominal_kv: &HashMap<u32, f64>,
     base_mva: f64,
 ) -> Result<RecordBatch> {
@@ -2361,18 +2338,9 @@ fn build_branches_batch(
     let mut rate_c = Float64Builder::new();
     let mut status = BooleanBuilder::new();
     let mut owner_id = Int32Builder::new();
-    // name is nullable dict_utf8_u32
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut from_nominal_kv = Float64Builder::new();
     let mut to_nominal_kv = Float64Builder::new();
-
-    let mut device_type = StringDictionaryBuilder::<Int32Type>::new();
-    let mut control_mode = StringDictionaryBuilder::<Int32Type>::new();
-    let mut control_target_flow_mw = Float64Builder::new();
-    let mut x_min_pu = Float64Builder::new();
-    let mut x_max_pu = Float64Builder::new();
-    let mut injected_voltage_mag_pu = Float64Builder::new();
-    let mut injected_voltage_angle_deg = Float64Builder::new();
     let mut parent_line_id = Int32Builder::new();
     let mut section_index = Int32Builder::new();
     let mut mrid = StringBuilder::new();
@@ -2380,26 +2348,6 @@ fn build_branches_batch(
     let mut b_from = Float64Builder::new();
     let mut g_to = Float64Builder::new();
     let mut b_to = Float64Builder::new();
-    let map_field_names = MapFieldNames {
-        entry: "entries".to_string(),
-        key: "key".to_string(),
-        value: "value".to_string(),
-    };
-    let mut facts_params = MapBuilder::new(
-        Some(map_field_names),
-        StringBuilder::new(),
-        Float64Builder::new(),
-    );
-
-    let mut facts_by_pair: HashMap<(u32, u32), Vec<&models::FactsDeviceRaw>> = HashMap::new();
-    for facts in facts_devices {
-        let key = if facts.bus_i <= facts.bus_j {
-            (facts.bus_i, facts.bus_j)
-        } else {
-            (facts.bus_j, facts.bus_i)
-        };
-        facts_by_pair.entry(key).or_default().push(facts);
-    }
 
     for (idx, branch) in branches.iter().enumerate() {
         branch_id.append_value((idx + 1) as i32);
@@ -2440,69 +2388,14 @@ fn build_branches_batch(
             branch.j,
             branch.ckt.as_ref(),
         ));
-        g_from.append_value(branch.gi / base_mva);
-        b_from.append_value(branch.bi / base_mva);
-        g_to.append_value(branch.gj / base_mva);
-        b_to.append_value(branch.bj / base_mva);
-
-        let pair_key = if branch.i <= branch.j {
-            (branch.i, branch.j)
-        } else {
-            (branch.j, branch.i)
-        };
-        let matched_facts = facts_by_pair.get(&pair_key).and_then(|records| {
-            if records.len() == 1 {
-                Some(records[0])
-            } else {
-                None
-            }
-        });
-
-        if let Some(facts) = matched_facts {
-            device_type.append_value(facts.device_type.as_ref());
-            control_mode.append_option(facts.control_mode.as_deref());
-            control_target_flow_mw.append_option(facts.target_flow_mw);
-            x_min_pu.append_option(facts.x_min_pu);
-            x_max_pu.append_option(facts.x_max_pu);
-            injected_voltage_mag_pu.append_option(facts.injected_voltage_mag_pu);
-            injected_voltage_angle_deg.append_option(facts.injected_voltage_angle_deg);
-
-            if facts.params.is_empty() {
-                facts_params
-                    .append(false)
-                    .context("building branch facts_params null entry")?;
-            } else {
-                for (k, v) in &facts.params {
-                    facts_params.keys().append_value(k.as_ref());
-                    facts_params.values().append_value(*v);
-                }
-                facts_params
-                    .append(true)
-                    .context("building branch facts_params entry")?;
-            }
-        } else {
-            device_type.append_null();
-            control_mode.append_null();
-            control_target_flow_mw.append_null();
-            x_min_pu.append_null();
-            x_max_pu.append_null();
-            injected_voltage_mag_pu.append_null();
-            injected_voltage_angle_deg.append_null();
-            facts_params
-                .append(false)
-                .context("building branch facts_params null entry")?;
-        }
+        // PSS/E RAW GI/BI/GJ/BJ are already per-unit line-end admittances on
+        // system MVA base (PSS/E Program Operation Manual §4.1.1.5). Preserve
+        // them directly without dividing by base_mva, including on out-of-service lines.
+        g_from.append_value(branch.gi);
+        b_from.append_value(branch.bi);
+        g_to.append_value(branch.gj);
+        b_to.append_value(branch.bj);
     }
-
-    let n = branches.len();
-    let facts_params_arr = facts_params.finish();
-    let facts_params_target_type = schema
-        .field_with_name("facts_params")
-        .expect("facts_params field must exist in branches schema")
-        .data_type()
-        .clone();
-    let facts_params_cast = arrow::compute::cast(&facts_params_arr, &facts_params_target_type)
-        .context("casting branches facts_params map")?;
 
     RecordBatch::try_new(
         schema,
@@ -2524,24 +2417,9 @@ fn build_branches_batch(
             Arc::new(name_b.finish()),
             Arc::new(from_nominal_kv.finish()),
             Arc::new(to_nominal_kv.finish()),
-            Arc::new(device_type.finish()),
-            Arc::new(control_mode.finish()),
-            Arc::new(control_target_flow_mw.finish()),
-            Arc::new(x_min_pu.finish()),
-            Arc::new(x_max_pu.finish()),
-            Arc::new(injected_voltage_mag_pu.finish()),
-            Arc::new(injected_voltage_angle_deg.finish()),
-            facts_params_cast,
             Arc::new(parent_line_id.finish()),
             Arc::new(section_index.finish()),
             Arc::new(mrid.finish()),
-            // v0.14.1: converters leave facility membership unknown.
-            null_bool_column(n),
-            null_bool_column(n),
-            null_bool_column(n),
-            null_bool_column(n),
-            // v0.14.4: GI/BI/GJ/BJ on base_mva. A parsed 0 is 0.0, including
-            // out-of-service lines. b_shunt above stays total line charging.
             Arc::new(g_from.finish()),
             Arc::new(b_from.finish()),
             Arc::new(g_to.finish()),
@@ -2549,6 +2427,147 @@ fn build_branches_batch(
         ],
     )
     .context("building branches batch")
+}
+
+/// Build the optional `facts_devices` table (sole authoritative FACTS input in v0.14.7+).
+///
+/// Preserves every parsed FACTS device as a distinct row. When multiple parallel
+/// branches connect the same unordered bus pair, `branch_id` is left null rather
+/// than guessing a circuit, and an unresolved-mapping diagnostic is logged.
+fn build_facts_devices_batch(
+    facts_devices: &[models::FactsDeviceRaw],
+    branches: &[models::Branch],
+) -> Result<RecordBatch> {
+    let schema =
+        Arc::new(table_schema(TABLE_FACTS_DEVICES).expect("facts_devices schema must exist"));
+
+    let mut branches_by_pair: HashMap<(u32, u32), Vec<i32>> = HashMap::new();
+    for (idx, b) in branches.iter().enumerate() {
+        let key = if b.i <= b.j { (b.i, b.j) } else { (b.j, b.i) };
+        branches_by_pair
+            .entry(key)
+            .or_default()
+            .push((idx + 1) as i32);
+    }
+
+    let mut device_id = StringDictionaryBuilder::<Int32Type>::new();
+    let mut branch_id = Int32Builder::new();
+    let mut bus_id = Int32Builder::new();
+    let mut device_type = StringDictionaryBuilder::<Int32Type>::new();
+    let mut status = BooleanBuilder::new();
+    let mut control_mode = StringDictionaryBuilder::<Int32Type>::new();
+    let mut target_flow_mw = Float64Builder::new();
+    let mut x_min_pu = Float64Builder::new();
+    let mut x_max_pu = Float64Builder::new();
+    let mut voltage_injection_mag_pu = Float64Builder::new();
+    let mut voltage_injection_angle_deg = Float64Builder::new();
+    let mut response_time_ms = Float64Builder::new();
+    let mut rating_mva = Float64Builder::new();
+    let mut dynamics_model_ref = StringDictionaryBuilder::<Int32Type>::new();
+    let map_field_names = MapFieldNames {
+        entry: "entries".to_string(),
+        key: "key".to_string(),
+        value: "value".to_string(),
+    };
+    let mut params = MapBuilder::new(
+        Some(map_field_names),
+        StringBuilder::new(),
+        Float64Builder::new(),
+    );
+    let mut name = StringDictionaryBuilder::<Int32Type>::new();
+
+    for (idx, facts) in facts_devices.iter().enumerate() {
+        let id = format!("facts_{}", idx + 1);
+        device_id.append_value(&id);
+
+        let pair_key = if facts.bus_i <= facts.bus_j {
+            (facts.bus_i, facts.bus_j)
+        } else {
+            (facts.bus_j, facts.bus_i)
+        };
+        match branches_by_pair.get(&pair_key).map(Vec::as_slice) {
+            Some([single_branch_id]) => {
+                branch_id.append_value(*single_branch_id);
+            }
+            Some(parallel) => {
+                branch_id.append_null();
+                eprintln!(
+                    "[raptrix-psse-rs] facts_devices: unresolved branch mapping for '{id}' \
+                     buses ({}, {}): {} parallel branches share this bus pair; branch_id left null",
+                    facts.bus_i,
+                    facts.bus_j,
+                    parallel.len()
+                );
+            }
+            None => {
+                branch_id.append_null();
+                eprintln!(
+                    "[raptrix-psse-rs] facts_devices: unresolved branch mapping for '{id}' \
+                     buses ({}, {}): no matching branch found; branch_id left null",
+                    facts.bus_i, facts.bus_j
+                );
+            }
+        }
+
+        bus_id.append_value(facts.bus_i as i32);
+        device_type.append_value(facts.device_type.as_ref());
+        status.append_value(true);
+        control_mode.append_option(facts.control_mode.as_deref());
+        target_flow_mw.append_option(facts.target_flow_mw);
+        x_min_pu.append_option(facts.x_min_pu);
+        x_max_pu.append_option(facts.x_max_pu);
+        voltage_injection_mag_pu.append_option(facts.injected_voltage_mag_pu);
+        voltage_injection_angle_deg.append_option(facts.injected_voltage_angle_deg);
+        response_time_ms.append_null();
+        rating_mva.append_null();
+        dynamics_model_ref.append_null();
+        if facts.params.is_empty() {
+            params
+                .append(false)
+                .context("building facts_devices.params null entry")?;
+        } else {
+            for (k, v) in &facts.params {
+                params.keys().append_value(k.as_ref());
+                params.values().append_value(*v);
+            }
+            params
+                .append(true)
+                .context("building facts_devices.params entry")?;
+        }
+        name.append_null();
+    }
+
+    let params_arr = params.finish();
+    let params_target_type = schema
+        .field_with_name("params")
+        .expect("params field must exist in facts_devices schema")
+        .data_type()
+        .clone();
+    let params_cast = arrow::compute::cast(&params_arr, &params_target_type)
+        .context("casting facts_devices params map")?;
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(device_id.finish()),
+            Arc::new(branch_id.finish()),
+            Arc::new(bus_id.finish()),
+            Arc::new(device_type.finish()),
+            Arc::new(status.finish()),
+            Arc::new(control_mode.finish()),
+            Arc::new(target_flow_mw.finish()),
+            Arc::new(x_min_pu.finish()),
+            Arc::new(x_max_pu.finish()),
+            Arc::new(voltage_injection_mag_pu.finish()),
+            Arc::new(voltage_injection_angle_deg.finish()),
+            Arc::new(response_time_ms.finish()),
+            Arc::new(rating_mva.finish()),
+            Arc::new(dynamics_model_ref.finish()),
+            params_cast,
+            Arc::new(name.finish()),
+        ],
+    )
+    .context("building facts_devices batch")
 }
 
 /// Push PSS/E generator section numerics into `generators.params` (keys are
@@ -2813,7 +2832,7 @@ fn build_loads_batch(loads: &[models::Load], base_mva: f64) -> Result<RecordBatc
     let mut q_i_pu = Float64Builder::new();
     let mut p_y_pu = Float64Builder::new();
     let mut q_y_pu = Float64Builder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
 
     for load in loads {
         bus_id.append_value(load.i as i32);
@@ -3011,13 +3030,17 @@ fn build_switched_shunts_batch(
         current_step.append_value(step_count);
         b_init_pu.append_value(binit_pu);
 
-        // v0.8.5: synthesize stable shunt_id — "{bus_id}_shunt_{n}" (1-indexed per bus).
+        // Non-null parent shunt_id assigned once at ingestion ("{bus_id}_shunt_{n}").
         let n = {
             let cnt = bus_shunt_counter.entry(shunt.i).or_insert(0);
             *cnt += 1;
             *cnt
         };
-        shunt_id.append_value(format!("{}_shunt_{}", shunt.i, n));
+        if shunt.shunt_id.trim().is_empty() {
+            shunt_id.append_value(format!("{}_shunt_{}", shunt.i, n));
+        } else {
+            shunt_id.append_value(shunt.shunt_id.as_ref());
+        }
     }
 
     let bus_id_arr = bus_id.finish();
@@ -3066,14 +3089,14 @@ fn build_switched_shunt_banks_batch(rows: &[models::SwitchedShuntBank]) -> Resul
         table_schema(TABLE_SWITCHED_SHUNT_BANKS).expect("switched_shunt_banks schema must exist"),
     );
 
-    let mut shunt_id = Int32Builder::new();
+    let mut shunt_id = StringDictionaryBuilder::<Int32Type>::new();
     let mut bank_id = Int32Builder::new();
     let mut b_mvar = Float64Builder::new();
     let mut status = BooleanBuilder::new();
     let mut step = Int32Builder::new();
 
     for row in rows {
-        shunt_id.append_value(row.shunt_id);
+        shunt_id.append_value(row.shunt_id.as_ref());
         bank_id.append_value(row.bank_id);
         b_mvar.append_value(row.b_mvar);
         status.append_value(row.status);
@@ -3150,10 +3173,6 @@ fn build_multi_section_lines_batch(rows: &[models::MultiSectionLine]) -> Result<
             Arc::new(rate_b_mva.finish()),
             Arc::new(status.finish()),
             Arc::new(name_b.finish()),
-            null_bool_column(rows.len()),
-            null_bool_column(rows.len()),
-            null_bool_column(rows.len()),
-            null_bool_column(rows.len()),
         ],
     )
     .context("building multi_section_lines batch")
@@ -3373,7 +3392,7 @@ fn build_transformers_2w_batch(
     let mut rate_b = Float64Builder::new();
     let mut rate_c = Float64Builder::new();
     let mut status = BooleanBuilder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut from_nominal_kv = Float64Builder::new();
     let mut to_nominal_kv = Float64Builder::new();
     let mut mrid = StringBuilder::new();
@@ -3497,10 +3516,6 @@ fn build_transformers_2w_batch(
             Arc::new(from_nominal_kv.finish()),
             Arc::new(to_nominal_kv.finish()),
             Arc::new(mrid.finish()),
-            null_bool_column(transformers.len()),
-            null_bool_column(transformers.len()),
-            null_bool_column(transformers.len()),
-            null_bool_column(transformers.len()),
             Arc::new(tap_min.finish()),
             Arc::new(tap_max.finish()),
             Arc::new(tap_limit_unit.finish()),
@@ -3542,7 +3557,7 @@ fn build_transformers_3w_batch(
     let mut rate_b = Float64Builder::new();
     let mut rate_c = Float64Builder::new();
     let mut status = BooleanBuilder::new();
-    let mut name_b = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut name_b = StringDictionaryBuilder::<Int32Type>::new();
     let mut nominal_kv_h = Float64Builder::new();
     let mut nominal_kv_m = Float64Builder::new();
     let mut nominal_kv_l = Float64Builder::new();
@@ -3648,10 +3663,6 @@ fn build_transformers_3w_batch(
             Arc::new(nominal_kv_m.finish()),
             Arc::new(nominal_kv_l.finish()),
             Arc::new(mrid.finish()),
-            null_bool_column(transformers.len()),
-            null_bool_column(transformers.len()),
-            null_bool_column(transformers.len()),
-            null_bool_column(transformers.len()),
             Arc::new(tap_min.finish()),
             Arc::new(tap_max.finish()),
             Arc::new(tap_limit_unit.finish()),

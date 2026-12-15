@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::models::{BusType, Network};
 use crate::transformer_convert::{
-    convert_z_to_system, normalize_code, series_z_on_from_tap, winding_taps_from_cw, TransformerId,
+    TransformerId, convert_z_to_system, normalize_code, series_z_on_from_tap, winding_taps_from_cw,
 };
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1085,11 @@ fn check_published_operating_point(r: &mut ValidationReport, network: &Network) 
             continue;
         }
         if let Some(hit) = branch_flow_hit(network, &buses, branch, sbase) {
-            push_hit("MMWG-7.3.3/infeasible-published-flow", hit, &mut branch_hits);
+            push_hit(
+                "MMWG-7.3.3/infeasible-published-flow",
+                hit,
+                &mut branch_hits,
+            );
         }
     }
     for tx in &network.transformers {
@@ -1142,11 +1146,7 @@ fn bus_is_disconnected(buses: &HashMap<u32, usize>, network: &Network, id: u32) 
         .is_some_and(|bus| bus.disconnected)
 }
 
-fn check_isolated_only(
-    r: &mut ValidationReport,
-    network: &Network,
-    buses: &HashMap<u32, usize>,
-) {
+fn check_isolated_only(r: &mut ValidationReport, network: &Network, buses: &HashMap<u32, usize>) {
     let mut gens = 0usize;
     let mut ireg = 0usize;
     let mut shown = 0usize;
@@ -1245,7 +1245,11 @@ fn bus_index(network: &Network) -> HashMap<u32, usize> {
         .collect()
 }
 
-fn energized<'a>(buses: &'a HashMap<u32, usize>, network: &'a Network, id: u32) -> Option<&'a crate::models::Bus> {
+fn energized<'a>(
+    buses: &'a HashMap<u32, usize>,
+    network: &'a Network,
+    id: u32,
+) -> Option<&'a crate::models::Bus> {
     let index = *buses.get(&id)?;
     let bus = network.buses.get(index)?;
     if bus.disconnected || !(bus.vm > 0.0) || !bus.vm.is_finite() || !bus.va.is_finite() {

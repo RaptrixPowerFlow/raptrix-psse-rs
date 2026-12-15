@@ -34,19 +34,21 @@ Arrow schema.
 | v23 – v34 | ✓ | v33 is the most common; treated as baseline layout. |
 | v35 | ✓ | Extra fields (branch NAME, generator NREG/BASLOD, switched-shunt NAME/NREG) detected via `VersionOffsets` struct. |
 
-### v0.14.6 contract (current)
+### v0.14.7 contract (current)
 
-- **18** required root tables (see `raptrix-cim-rs` `docs/schema-contract.md`). **`ibr_devices` is removed**; inverter-based resources are modeled only on **`generators`** (`is_ibr`, `ibr_subtype`).
-- **Emit v0.14.6**; readers accept **`v0.14.6`**, **`0.14.6`**, **`v0.14.5`**, and **`0.14.5`**. Older stamps, including v0.14.4, are rejected (re-export required). `v0.15.0` is not used.
+- **19** required root tables (`dc_converters` promoted to required table #19, zero rows allowed; see `raptrix-cim-rs` `docs/schema-contract.md`). **`ibr_devices` is removed**; inverter-based resources are modeled only on **`generators`** (`is_ibr`, `ibr_subtype`).
+- **Emit v0.14.7**; readers accept only **`v0.14.7`** and **`0.14.7`**. Earlier files must be re-emitted from authoritative inputs. `v0.15.0` remains reserved for the external product freeze.
 - RAW/DYR does not carry IT/PE fraction, cooling carve-out, multi-sag, envelope preset, or CLO verification. The default export omits `computational_load_profiles` and leaves `computational_load_mode` null. `ExportOptions.computational_load_profiles` emits caller-supplied rows; fields the caller leaves unset stay null.
 - Dynamics `params` positional keys are `p1`..`pN`. Dictionary names are added when the DYR length matches. `WTTQA1` breakpoints are `pwr1`..`pwr4`. `GENSAL` / `GENSAE` `H` / `D` / `xd_prime` follow the dictionary.
 - `dc_lines_2w` stays **15** columns. `p_setpoint_mw` is rectifier DC power. `q_from_mvar` and `q_to_mvar` stay null on this path. The DC schedule is not copied into `buses.p_sched`.
-- `dc_converters` is emitted on every file (zero rows when the case has no terminals) and is **not** one of the 18 canonical tables. `raptrix.features.dc_converters=true`. A three-record LCC group writes rectifier and inverter rows. A shorthand DC line and a section-9 VSC line do not. `is_meter_end` does not move `p_setpoint_mw`. LCC rows leave the eight VSC columns null. `alpha_deg` and `gamma_deg` stay null.
-- `branches` appends `g_from`, `b_from`, `g_to`, `b_to` after `is_bptf`: parsed `GI` / `BI` / `GJ` / `BJ` divided by `metadata.base_mva`. A parsed 0 is `0`, including out-of-service lines. Positive susceptance is capacitive. `branches.b_shunt` remains total line charging, not the sum of the end shunts. In-service ends are still added to `buses.g_shunt` and `buses.b_shunt`.
-- `metadata.computational_load_mode` stays null. `computational_load_profiles` is not emitted.
+- `dc_converters` is required table #19 (zero rows allowed; no `raptrix.features.dc_converters` flag). A three-record LCC group writes rectifier and inverter rows. A shorthand DC line and a section-9 VSC line do not. `is_meter_end` does not move `p_setpoint_mw`. LCC rows leave the eight VSC columns null. `alpha_deg` and `gamma_deg` stay null.
+- `branches` carries `g_from`, `b_from`, `g_to`, `b_to` directly from parsed `GI` / `BI` / `GJ` / `BJ` in **native per-unit** on `metadata.base_mva` (no division by `base_mva`). A parsed 0 is `0`, including out-of-service lines. Positive susceptance is capacitive. `branches.b_shunt` remains total line charging, not the sum of the end shunts. **Option A (v0.14.7):** `buses.g_shunt` and `buses.b_shunt` are strictly bus-attached shunts; branch-end admittances are never folded into bus aggregates.
+- `facts_devices` is the sole authoritative FACTS table (`raptrix.features.facts_devices=true` only when non-empty). The eight duplicated FACTS columns are removed from `branches`.
+- `facility_memberships` is an optional sidecar table (omitted by raw PSS/E converter); `is_secured`, `is_bes`, `is_bps`, `is_bptf` are removed from core tables.
+- All string dictionaries use `Dictionary(Int32, Utf8)`. Both `switched_shunts.shunt_id` and `switched_shunt_banks.shunt_id` are non-null `Dictionary(Int32, Utf8)` using deterministic `"{bus_id}_shunt_{n}"` assigned once at ingestion.
+- `metadata.computational_load_mode` stays null unless `ExportOptions.computational_load_profiles` is supplied.
 - Trailing nullable `switched_shunts.shunt_control_mode` / `regulated_bus_id` map PSS/E MODSW 0/1/2 and SWREG/SWREM. Other MODSW → null + `unknown_modsw`.
 - Trailing nullable transformer tap / PST control (`tap_min` / `tap_max` / `tap_limit_unit` / `n_positions` / `tap_step` / `tap_control_mode` / `regulated_bus_id` / `operation_time_min`) is mapped from RAW COD1/CONT1/RMA1/RMI1/NTP1. **3W is winding H / COD1 only** (M/L LTC is out of scope). `operation_time_min` is always null from RAW.
-- Trailing nullable **`is_secured` / `is_bes` / `is_bps` / `is_bptf`** on `branches`, `transformers_2w`, `transformers_3w`, and `multi_section_lines` are **null**. Do not invent BES from kV.
 - Optional root tables **`remedial_action_schemes`**, **`contingency_island_analysis`**, and **`contingency_sequences`** are **not** emitted by this PSS/E converter (no RAW mapping today).
 - `contingencies` is a zero-row stub (`raptrix.features.contingencies_stub=true`, `tpl_category` / `reserved` null) unless `convert --con` is set. `--con` reads a PSS/E `CONTINGENCY` / `END` file. A contingency is written only when every action resolves to one in-service record. `DISCONNECT BRANCH` and `OPEN BRANCH` become `branch_outage` with `status_change` true. `CLOSE BRANCH` is the same element with `status_change` false. `REMOVE MACHINE` and `REMOVE UNIT` become `gen_trip` (`bus_id` and the machine id). `REMOVE LOAD` becomes `load_shed` of that load's constant-power MW. A zero constant-power load is dropped as an action and does not shed the bus. `SET BUS … LOAD TO 0 MW` becomes one `load_shed` with `amount_mw` 0 and one in-service load id at that bus. Any other load setpoint is omitted. Branch actions also store `equipment_kind=psse_branch` and `equipment_id={from}|{to}|{ckt}` in the file's bus order. A line stores the 1-based `branches.branch_id`. A two-winding or three-winding transformer stores `branch_id=-1`; the endpoint key is the identity. A three-winding match is the whole transformer, on any of its winding pairs. Endpoint lookup accepts either bus order and a trimmed circuit id, quoted or not. An unknown action, a miss, or more than one match omits the whole contingency. An empty body is omitted. A repeated name keeps the first occurrence. The converter prints counts only.
 - `loads` includes additive ZIP fidelity columns in v0.9.1+: `p_i_pu`, `q_i_pu`, `p_y_pu`, `q_y_pu`, plus trailing nullable **`mrid`** (null from PSS/E).
@@ -102,8 +104,8 @@ several `buses` columns:
 | `q_sched` | Σ(in-service generator QG) − Σ(in-service load QL), all / SBASE (= `qg_sched_pu − qd_load_pu`) |
 | `qd_load_pu` | Σ(in-service load QL) / SBASE — signed reactive load (positive = inductive, negative = capacitive when QL < 0) **(v0.9.4+)** |
 | `qg_sched_pu` | Σ(in-service generator QG) / SBASE — pure scheduled reactive injection (any sign) **(v0.9.4+)** |
-| `g_shunt` | Bus GL/SBASE + Σ(in-service fixed-shunt GL/SBASE) + Σ(in-service branch GI at from-bus) + Σ(in-service branch GJ at to-bus) |
-| `b_shunt` | Bus BL/SBASE + Σ(in-service fixed-shunt BL/SBASE) + Σ(in-service branch BI at from-bus) + Σ(in-service branch BJ at to-bus) |
+| `g_shunt` | Bus GL/SBASE + Σ(in-service fixed-shunt GL/SBASE) (bus-only; branch-end GI/GJ stay on `branches`) |
+| `b_shunt` | Bus BL/SBASE + Σ(in-service fixed-shunt BL/SBASE) (bus-only; branch-end BI/BJ stay on `branches`) |
 | `q_min` | min(QB) over in-service generators at bus; −9999 pu for PQ load buses |
 | `q_max` | max(QT) over in-service generators at bus; 9999 pu for PQ load buses |
 | *(ordering)* | — | — | After aggregation, if `q_min` > `q_max`, the exporter **swaps** them so the bus row satisfies interchange `q_min` ≤ `q_max`. PSS/E `QB`/`QT` on each `generators` row are unchanged; this only normalizes the **bus-level** envelope for solvers that assume ordered limits. |
@@ -112,10 +114,10 @@ several `buses` columns:
 | `v_mag_set` | Last in-service generator **VS** when finite and non-zero (PSS/E “unset” VS is 0); otherwise **Bus VM** — no band clamp on export |
 | `v_ang_set` | Bus VA in degrees |
 
-> **Design note**: `GI` / `BI` / `GJ` / `BJ` are written on the branch as
-> `g_from` / `b_from` / `g_to` / `b_to` (each divided by `base_mva`). In-service
-> ends are also included in `buses.g_shunt` and `buses.b_shunt`. A consumer that
-> already injects those bus aggregates must not add the branch-end columns again.
+> **Design note (Option A, v0.14.7+)**: `GI` / `BI` / `GJ` / `BJ` are native per-unit
+> line-end admittances on `metadata.base_mva` (PSS/E §4.1.1.5) and are written
+> exclusively on `branches.g_from` / `b_from` / `g_to` / `b_to` with no division
+> by `base_mva`. They are **never** folded into `buses.g_shunt` / `buses.b_shunt`.
 
 ---
 
@@ -261,10 +263,10 @@ that rebuild shunt injections from `fixed_shunts` alone get the correct totals.
 | RATEB | `rateb` | `rate_b` | RATEB / SBASE. |
 | RATEC | `ratec` | `rate_c` | RATEC / SBASE. |
 | ST | `st` | `status` | Bool. Out-of-service rows stay in the table with `status=false`. |
-| GI | `gi` | `g_from` | From-end conductance, `GI / base_mva`. A parsed 0 is 0, including out-of-service lines. Also added to `buses.g_shunt` when the branch is in service. |
-| BI | `bi` | `b_from` | From-end susceptance, `BI / base_mva`. Positive is capacitive. A parsed 0 is 0. In-service values are included in `buses.b_shunt`. |
-| GJ | `gj` | `g_to` | To-end conductance, `GJ / base_mva`. Same zero and out-of-service rule as `g_from`. |
-| BJ | `bj` | `b_to` | To-end susceptance, `BJ / base_mva`. Positive is capacitive. |
+| GI | `gi` | `g_from` | From-end conductance in native per-unit (no division by `base_mva`). A parsed 0 is 0, including out-of-service lines. Not added to `buses.g_shunt`. |
+| BI | `bi` | `b_from` | From-end susceptance in native per-unit. Positive is capacitive. A parsed 0 is 0. Not added to `buses.b_shunt`. |
+| GJ | `gj` | `g_to` | To-end conductance in native per-unit. Same zero and out-of-service rule as `g_from`. |
+| BJ | `bj` | `b_to` | To-end susceptance in native per-unit. Positive is capacitive. |
 | MET | `met` | *(not stored)* | Metered end flag. |
 | LEN | `len` | *(not stored)* | Line length (user units). |
 | O1 | `o1` | *(not stored)* | Owner number. |
@@ -468,9 +470,7 @@ When no matching supported machine model is present, `generators.h = 0.0`,
 
 ## PSS/E RAW coverage (solver-oriented)
 
-**Exported today (static RAW path):** bus, load (PQ + ZIP columns — see `loads` schema), fixed shunt, generator, branch (including per-end `g_from` / `b_from` / `g_to` / `b_to`), 2W/3W transformer, area, zone, owner, switched shunt (+ derived `switched_shunt_banks`), multi-section line, two-terminal / VSC DC (`dc_lines_2w`, plus `dc_converters` for three-record LCC lines), FACTS (merged onto matching `branches` FACTS columns where paired).
-
-**Parsed but not written as standalone RPF tables:** FACTS rows are folded into `branches` when a branch pair matches; there is no separate `facts_devices` batch in this exporter yet.
+**Exported today (static RAW path):** bus, load (PQ + ZIP columns — see `loads` schema), fixed shunt, generator, branch (including native per-unit per-end `g_from` / `b_from` / `g_to` / `b_to`), 2W/3W transformer, area, zone, owner, switched shunt (+ derived `switched_shunt_banks` joined by non-null `shunt_id`), multi-section line, two-terminal / VSC DC (`dc_lines_2w`, plus required table #19 `dc_converters` for three-record LCC lines), and optional `facts_devices` (sole authoritative FACTS table).
 
 **Parser skips (records discarded in `parser.rs`):** SYSTEM-WIDE DATA, SYSTEM SWITCHING DEVICE, impedance correction, inter-area transfer, GNE device, induction machine blocks — no `Network` fields today. Multi-terminal DC is only flagged via `has_multi_terminal_dc`; no MTDC table in the interchange.
 

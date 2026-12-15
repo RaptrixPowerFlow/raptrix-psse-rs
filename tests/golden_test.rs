@@ -29,13 +29,6 @@ use raptrix_cim_arrow::{
 const EXTERNAL_DIR: &str = "tests/data/external";
 const GOLDEN_DIR: &str = "tests/golden";
 
-const MEMBERSHIP_TABLES: &[&str] = &[
-    TABLE_BRANCHES,
-    TABLE_TRANSFORMERS_2W,
-    TABLE_TRANSFORMERS_3W,
-    TABLE_MULTI_SECTION_LINES,
-];
-
 const TAP_CONTROL_TABLES: &[&str] = &[TABLE_TRANSFORMERS_2W, TABLE_TRANSFORMERS_3W];
 const TAP_CONTROL_COLUMNS: &[&str] = &[
     "tap_min",
@@ -232,25 +225,30 @@ fn assert_tap_control_contract(path: &str) {
     }
 }
 
-fn assert_membership_flags_all_null(path: &str) {
+fn assert_core_tables_clean_v0147(path: &str) {
     let tables = raptrix_cim_arrow::read_rpf_tables(path).expect("read golden rpf");
-    for table_name in MEMBERSHIP_TABLES {
+    for table_name in [
+        TABLE_BRANCHES,
+        TABLE_TRANSFORMERS_2W,
+        TABLE_TRANSFORMERS_3W,
+        TABLE_MULTI_SECTION_LINES,
+    ] {
         let batch = tables
             .iter()
             .find(|(n, _)| n == table_name)
             .map(|(_, b)| b)
             .unwrap_or_else(|| panic!("{path} missing {table_name}"));
         for name in ["is_secured", "is_bes", "is_bps", "is_bptf"] {
-            let col = batch
-                .column_by_name(name)
-                .unwrap_or_else(|| panic!("{path} {table_name} missing {name}"));
-            assert_eq!(
-                col.null_count(),
-                col.len(),
-                "{path} {table_name}.{name} must be all-null (converters do not invent BES/secured)"
+            assert!(
+                batch.column_by_name(name).is_none(),
+                "{path} {table_name}.{name} must not exist on core tables in v0.14.7"
             );
         }
     }
+    assert!(
+        !tables.iter().any(|(n, _)| n == "facility_memberships"),
+        "{path}: converters do not invent facility_memberships"
+    );
 }
 
 #[derive(Debug)]
@@ -518,13 +516,9 @@ fn run_case(
             "rpf_version mismatch: expected {RPF_VERSION}, got {rpf_version}"
         ));
     }
-    if metadata
-        .get("raptrix.features.dc_converters")
-        .map(String::as_str)
-        != Some("true")
-    {
+    if metadata.contains_key("raptrix.features.dc_converters") {
         return Err(format!(
-            "{case_name}: missing raptrix.features.dc_converters=true"
+            "{case_name}: obsolete raptrix.features.dc_converters must be absent in v0.14.7"
         ));
     }
     let tables = raptrix_cim_arrow::read_rpf_tables(Path::new(&out_s))
@@ -616,7 +610,7 @@ fn run_case(
 
 #[test]
 fn golden_build_all_external_raw_cases() {
-    assert_eq!(RPF_VERSION, "v0.14.6");
+    assert_eq!(RPF_VERSION, "v0.14.7");
 
     let external_dir = Path::new(EXTERNAL_DIR);
     if !external_dir.exists() {
@@ -717,7 +711,7 @@ fn golden_build_all_external_raw_cases() {
     }
 
     for t in &timings {
-        assert_membership_flags_all_null(&t.output_file);
+        assert_core_tables_clean_v0147(&t.output_file);
         assert_tap_control_contract(&t.output_file);
         assert_shunt_control_columns(&t.output_file);
         if t.case_name.contains("Memphis") {

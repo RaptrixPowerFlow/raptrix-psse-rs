@@ -335,15 +335,21 @@ CONTRACT SMOKE
         .find(|(name, _)| name == TABLE_METADATA)
         .map(|(_, batch)| batch)
         .expect("missing metadata table");
-    let band = metadata
-        .column_by_name("hour_ahead_uncertainty_band")
-        .expect("missing metadata.hour_ahead_uncertainty_band")
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .expect("hour_ahead_uncertainty_band must be Float64");
     assert!(
-        band.is_null(0),
-        "legacy PSS/E export keeps extended metadata columns null"
+        metadata
+            .column_by_name("hour_ahead_uncertainty_band")
+            .is_none(),
+        "advisory fields moved to scenario_context in v0.14.7"
+    );
+    let q_infeasible = metadata
+        .column_by_name("solver_q_limit_infeasible_count")
+        .expect("missing metadata.solver_q_limit_infeasible_count")
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("solver_q_limit_infeasible_count must be Int32");
+    assert!(
+        q_infeasible.is_null(0),
+        "planning PSS/E export keeps solver diagnostic counters null"
     );
 
     let loads = tables
@@ -1268,7 +1274,7 @@ BUS TYPE
     )
     .expect("conversion should succeed");
 
-    assert_eq!(RPF_VERSION, "v0.14.6");
+    assert_eq!(RPF_VERSION, "v0.14.7");
     let metadata = rpf_file_metadata(&out_path).expect("rpf_file_metadata");
     assert_eq!(
         metadata
@@ -1315,23 +1321,23 @@ BUS TYPE
         .iter()
         .find(|(name, _)| name == TABLE_BRANCHES)
         .expect("branches table");
-    assert_eq!(branches.schema().fields().len(), 36);
-    assert_eq!(branches.schema().field(28).name(), "is_secured");
-    assert_eq!(branches.schema().field(29).name(), "is_bes");
-    assert_eq!(branches.schema().field(30).name(), "is_bps");
-    assert_eq!(branches.schema().field(31).name(), "is_bptf");
-    assert_eq!(branches.schema().field(32).name(), "g_from");
-    assert_eq!(branches.schema().field(33).name(), "b_from");
-    assert_eq!(branches.schema().field(34).name(), "g_to");
-    assert_eq!(branches.schema().field(35).name(), "b_to");
-    for name in ["is_secured", "is_bes", "is_bps", "is_bptf"] {
-        let col = branches
-            .column_by_name(name)
-            .unwrap_or_else(|| panic!("branches.{name}"));
-        assert_eq!(
-            col.null_count(),
-            col.len(),
-            "branches.{name} must be all-null (converters do not invent BES/secured)"
+    assert_eq!(branches.schema().fields().len(), 24);
+    assert_eq!(branches.schema().field(20).name(), "g_from");
+    assert_eq!(branches.schema().field(21).name(), "b_from");
+    assert_eq!(branches.schema().field(22).name(), "g_to");
+    assert_eq!(branches.schema().field(23).name(), "b_to");
+    for name in [
+        "is_secured",
+        "is_bes",
+        "is_bps",
+        "is_bptf",
+        "device_type",
+        "control_mode",
+        "facts_params",
+    ] {
+        assert!(
+            branches.column_by_name(name).is_none(),
+            "branches.{name} must be removed in v0.14.7"
         );
     }
     let branch_mrid = branches
@@ -1355,12 +1361,9 @@ BUS TYPE
         (0..gen_mrid.len()).any(|i| !gen_mrid.is_null(i)),
         "at least one generator row must carry non-null mrid"
     );
-    assert_eq!(
-        metadata
-            .get("raptrix.features.dc_converters")
-            .map(|v| v.as_str())
-            .unwrap_or(""),
-        "true"
+    assert!(
+        !metadata.contains_key("raptrix.features.dc_converters"),
+        "dc_converters is required table #19 with no feature flag"
     );
     let (_, dc_lines) = tables
         .iter()
@@ -1380,9 +1383,9 @@ BUS TYPE
         .iter()
         .find(|(name, _)| name == TABLE_CONTINGENCIES)
         .expect("contingencies table");
-    assert_eq!(contingencies.schema().fields().len(), 10);
-    assert_eq!(contingencies.schema().field(8).name(), "tpl_category");
-    assert_eq!(contingencies.schema().field(9).name(), "reserved");
+    assert_eq!(contingencies.schema().fields().len(), 4);
+    assert_eq!(contingencies.schema().field(2).name(), "tpl_category");
+    assert_eq!(contingencies.schema().field(3).name(), "reserved");
     assert_eq!(contingencies.num_rows(), 0);
     assert!(
         tables
@@ -1539,7 +1542,9 @@ VANG DEGREES
 fn branch_end_shunts_are_per_unit_including_out_of_service() {
     let raw_path = unique_temp_path("branch_end_shunts", "raw");
     let out_path = unique_temp_path("branch_end_shunts", "rpf");
-    let raw = r#"0, 100.0, 33, 0, 0, 60.0 / END SHUNTS
+    // PSS/E RAW GI/BI/GJ/BJ are native per-unit on SBASE (no division by base_mva).
+    // Include classic, negative metered-end J, and out-of-service lines plus a fixed bus shunt.
+    let raw = r#"0, 200.0, 33, 0, 0, 60.0 / END SHUNTS
 END SHUNTS
 END SHUNTS
 1,'B1',230.0,1,1,1,1,1.00,0.00,1.10,0.90,1.10,0.90
@@ -1548,10 +1553,11 @@ END SHUNTS
 4,'B4',230.0,1,1,1,1,1.00,0.00,1.10,0.90,1.10,0.90
 0 / END OF BUS DATA, BEGIN LOAD DATA
 0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA
+1,'1 ',1,4.0,-20.0
 0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA
 0 / END OF GENERATOR DATA, BEGIN BRANCH DATA
-1,2,'1 ',0.0,0.1,0.05,100.0,0.0,0.0,10.0,20.0,30.0,-40.0,1
-3,4,'1 ',0.0,0.1,0.20,100.0,0.0,0.0,0.0,5.0,0.0,0.0,0
+1,-2,'1 ',0.0,0.1,0.05,100.0,0.0,0.0,0.01,0.02,0.03,-0.04,1
+3,4,'1 ',0.0,0.1,0.20,100.0,0.0,0.0,0.0,0.05,0.0,0.0,0
 0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA
 0 / END OF TRANSFORMER DATA, BEGIN AREA INTERCHANGE DATA
 0 / END OF AREA INTERCHANGE DATA, BEGIN TWO-TERMINAL DC DATA
@@ -1609,10 +1615,11 @@ END SHUNTS
         .unwrap();
     assert_eq!(branches.num_rows(), 2);
     assert!(status.value(0));
-    assert!((g_from.value(0) - 0.10).abs() < 1e-12);
-    assert!((b_from.value(0) - 0.20).abs() < 1e-12);
-    assert!((g_to.value(0) - 0.30).abs() < 1e-12);
-    assert!((b_to.value(0) - -0.40).abs() < 1e-12);
+    // Native pu values preserved verbatim even when SBASE = 200 MVA and J is negative (-2).
+    assert!((g_from.value(0) - 0.01).abs() < 1e-12);
+    assert!((b_from.value(0) - 0.02).abs() < 1e-12);
+    assert!((g_to.value(0) - 0.03).abs() < 1e-12);
+    assert!((b_to.value(0) - -0.04).abs() < 1e-12);
     assert!((b_shunt.value(0) - 0.05).abs() < 1e-12);
     assert!(!status.value(1));
     assert!(!g_from.is_null(1) && g_from.value(1) == 0.0);
@@ -1621,6 +1628,8 @@ END SHUNTS
     assert!(!b_to.is_null(1) && b_to.value(1) == 0.0);
     assert!((b_shunt.value(1) - 0.20).abs() < 1e-12);
 
+    // Option A: buses.g_shunt / b_shunt contain ONLY bus-attached shunts (GL/BL / SBASE),
+    // never branch-end GI/BI/GJ/BJ.
     let (_, buses) = tables
         .iter()
         .find(|(name, _)| name == TABLE_BUSES)
@@ -1646,20 +1655,117 @@ END SHUNTS
     for i in 0..bus_id.len() {
         match bus_id.value(i) {
             1 => {
-                assert!((g_shunt.value(i) - 0.10).abs() < 1e-12);
-                assert!((bus_b.value(i) - 0.20).abs() < 1e-12);
+                // Only fixed shunt (4.0 / 200.0 = 0.02, -20.0 / 200.0 = -0.10)
+                assert!((g_shunt.value(i) - 0.02).abs() < 1e-12);
+                assert!((bus_b.value(i) - -0.10).abs() < 1e-12);
             }
-            2 => {
-                assert!((g_shunt.value(i) - 0.30).abs() < 1e-12);
-                assert!((bus_b.value(i) - -0.40).abs() < 1e-12);
-            }
-            3 | 4 => {
+            2 | 3 | 4 => {
                 assert!(g_shunt.value(i).abs() < 1e-12);
                 assert!(bus_b.value(i).abs() < 1e-12);
             }
             other => panic!("unexpected bus {other}"),
         }
     }
+
+    let _ = fs::remove_file(raw_path);
+    let _ = fs::remove_file(out_path);
+}
+
+#[test]
+fn facts_devices_emitted_as_authoritative_table_without_guessing_parallel_circuits() {
+    let raw_path = unique_temp_path("facts_devices_v0147", "raw");
+    let out_path = unique_temp_path("facts_devices_v0147", "rpf");
+    // Branch 1: unique (1,2). Branches 2 & 3: parallel (2,3).
+    // FACTS: two devices on unique (1,2) (one-to-many), one device on parallel (2,3) (ambiguous -> null branch_id).
+    let raw = r#"0, 100.0, 33, 0, 0, 60.0 / FACTS
+FACTS
+FACTS
+1,'B1',230.0,3,1,1,1,1.00,0.00,1.10,0.90,1.10,0.90
+2,'B2',230.0,1,1,1,1,1.00,0.00,1.10,0.90,1.10,0.90
+3,'B3',230.0,1,1,1,1,1.00,0.00,1.10,0.90,1.10,0.90
+0 / END OF BUS DATA, BEGIN LOAD DATA
+0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA
+0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA
+1,'1 ',50.0,0.0,100.0,-100.0,1.00,0,100.0,0.0,1.0,0.0,0.0,1.0,1,100.0,200.0,0.0
+0 / END OF GENERATOR DATA, BEGIN BRANCH DATA
+1,2,'1 ',0.01,0.10,0.02,100.0,100.0,100.0,0.0,0.0,0.0,0.0,1
+2,3,'1 ',0.01,0.10,0.02,100.0,100.0,100.0,0.0,0.0,0.0,0.0,1
+2,3,'2 ',0.01,0.10,0.02,100.0,100.0,100.0,0.0,0.0,0.0,0.0,1
+0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA
+0 / END OF TRANSFORMER DATA, BEGIN AREA INTERCHANGE DATA
+0 / END OF AREA INTERCHANGE DATA, BEGIN TWO-TERMINAL DC DATA
+0 / END OF TWO-TERMINAL DC DATA, BEGIN VSC DC LINE DATA
+0 / END OF VSC DC LINE DATA, BEGIN IMPEDANCE CORRECTION DATA
+0 / END OF IMPEDANCE CORRECTION DATA, BEGIN MULTI-TERMINAL DC DATA
+0 / END OF MULTI-TERMINAL DC DATA, BEGIN MULTI-SECTION LINE DATA
+0 / END OF MULTI-SECTION LINE DATA, BEGIN ZONE DATA
+0 / END OF ZONE DATA, BEGIN INTER-AREA TRANSFER DATA
+0 / END OF INTER-AREA TRANSFER DATA, BEGIN OWNER DATA
+0 / END OF OWNER DATA, BEGIN FACTS DEVICE DATA
+'SMARTVALVE1', 1, 2, 1, 0.0, 0.0, 1.0, 100.0
+'SMARTVALVE2', 1, 2, 1, 0.0, 0.0, 1.0, 100.0
+'TCSC_PAR', 2, 3, 1, 0.0, 0.0, 1.0, 100.0
+0 / END OF FACTS DEVICE DATA, BEGIN SWITCHED SHUNT DATA
+1, 1, 0, 1, 1.05, 0.95, 0, 100.0, '', 10.0, 2, 10.0
+1, 1, 0, 1, 1.06, 0.94, 0, 100.0, '', 20.0, 1, 20.0
+0 / END OF SWITCHED SHUNT DATA
+"#;
+    fs::write(&raw_path, raw).expect("write raw");
+    raptrix_psse_rs::write_psse_to_rpf(
+        raw_path.to_str().unwrap(),
+        None,
+        out_path.to_str().unwrap(),
+    )
+    .expect("conversion");
+
+    let meta = rpf_file_metadata(&out_path).expect("meta");
+    assert_eq!(
+        meta.get("raptrix.features.facts").map(String::as_str),
+        Some("true")
+    );
+    let tables = read_rpf_tables(&out_path).expect("read");
+    let (_, facts) = tables
+        .iter()
+        .find(|(n, _)| n == "facts_devices")
+        .expect("facts_devices table");
+    assert_eq!(facts.num_rows(), 3);
+    let branch_ids = facts
+        .column_by_name("branch_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    // Both devices on unique (1,2) keep distinct rows pointing to branch 1.
+    assert_eq!(branch_ids.value(0), 1);
+    assert_eq!(branch_ids.value(1), 1);
+    // Parallel lines (2,3) stay unresolved (null) instead of guessing circuit 1 or 2.
+    assert!(branch_ids.is_null(2));
+
+    // Switched shunts and banks share deterministic non-null Dict(Int32, Utf8) IDs.
+    let (_, shunts) = tables
+        .iter()
+        .find(|(n, _)| n == "switched_shunts")
+        .expect("switched_shunts");
+    let (_, banks) = tables
+        .iter()
+        .find(|(n, _)| n == "switched_shunt_banks")
+        .expect("switched_shunt_banks");
+    assert_eq!(shunts.num_rows(), 2);
+    assert_eq!(banks.num_rows(), 3);
+    assert!(
+        !shunts
+            .schema()
+            .field_with_name("shunt_id")
+            .unwrap()
+            .is_nullable()
+    );
+    assert!(
+        !banks
+            .schema()
+            .field_with_name("shunt_id")
+            .unwrap()
+            .is_nullable()
+    );
 
     let _ = fs::remove_file(raw_path);
     let _ = fs::remove_file(out_path);

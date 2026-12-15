@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.0] - 2026-12-14
+
+### RPF v0.14.7 (raptrix-cim-arrow 0.8.0)
+
+- Clean-cut upgrade to RPF `v0.14.7` via `raptrix-cim-arrow` 0.8.0; writers emit `v0.14.7` and readers accept `v0.14.7` / `0.14.7` only.
+- Branch-end shunts (`GI`/`BI`/`GJ`/`BJ`) stay exclusively on `branches` (`g_from`/`b_from`/`g_to`/`b_to`) without leaking into bus `fixed_shunts`.
+- Unified `Int32` dictionary indices, non-null deterministic `shunt_id` foreign keys on `switched_shunt_banks`, required `dc_converters` (#19), and `facts_devices` deduplication.
+
 ## [0.7.10] - 2026-11-16
 
 - Optional `convert --con` writes resolved PSS/E contingency actions into `contingencies`. Without `--con` the table stays a zero-row stub. A row is kept only when every action resolves. `DISCONNECT BRANCH` and `OPEN BRANCH` are open `branch_outage` elements. `CLOSE BRANCH` sets `status_change` false. `REMOVE MACHINE` and `REMOVE UNIT` are `gen_trip`. `REMOVE LOAD` sheds that load's constant-power MW. `SET BUS … LOAD TO 0 MW` sheds the bus. Branch actions carry `equipment_kind=psse_branch` and an endpoint id. A transformer uses a negative `branch_id` sentinel. The RPF stamp stays v0.14.6.

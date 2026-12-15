@@ -46,8 +46,8 @@ pub struct Network {
     /// Two-terminal and VSC DC line records (sections 8 and 8b).
     pub dc_lines_2w: Vec<DcLine2W>,
     /// AC terminals of three-record LCC lines. Shorthand and VSC section rows
-    /// do not produce entries. Written as `dc_converters`, which is not one of
-    /// the 18 canonical equipment tables.
+    /// do not produce entries. Written as required table #19 `dc_converters`
+    /// (zero rows allowed).
     pub dc_converters: Vec<DcConverter>,
     /// Zone data records (section 13).
     pub zones: Vec<Zone>,
@@ -660,13 +660,16 @@ pub struct SwitchedShunt {
     pub steps: Vec<f64>,
     /// Compact N/B pairs retained for per-bank decomposition.
     pub bank_pairs: Vec<(u32, f64)>,
+    /// Deterministic non-null parent identity (`"{bus_id}_shunt_{n}"`), assigned
+    /// once at ingestion in deterministic source order.
+    pub shunt_id: Box<str>,
 }
 
-/// Switched-shunt bank row for the v0.8.9 `switched_shunt_banks` table.
+/// Switched-shunt bank row for the `switched_shunt_banks` table.
 #[derive(Debug, Default, Clone)]
 pub struct SwitchedShuntBank {
-    /// Integer shunt row id (1-indexed, write-order aligned).
-    pub shunt_id: i32,
+    /// Parent shunt identifier matching `switched_shunts.shunt_id`.
+    pub shunt_id: Box<str>,
     /// Integer bank id (1-indexed within shunt).
     pub bank_id: i32,
     /// Step susceptance in MVAr.

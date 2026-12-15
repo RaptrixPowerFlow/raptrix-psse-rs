@@ -1297,6 +1297,7 @@ fn parse_switched_shunt_pre32(f: &[String], psse_version: u32) -> Option<Switche
         binit: field_f64(f, binit_idx),
         steps,
         bank_pairs,
+        shunt_id: Box::from(""),
     })
 }
 
@@ -1331,6 +1332,7 @@ fn parse_switched_shunt_record(
         binit: field_f64(f, off.sw_binit_idx),
         steps,
         bank_pairs,
+        shunt_id: Box::from(""),
     })
 }
 
@@ -2293,7 +2295,14 @@ fn parse_raw_impl(path: &Path, mut branch_diag: Option<&mut BranchDeckStats>) ->
             // ================================================================
             ParseState::SwitchedShunt => {
                 let f = tokenize(data);
-                if let Some(ss) = parse_switched_shunt_record(&f, &off, psse_version) {
+                if let Some(mut ss) = parse_switched_shunt_record(&f, &off, psse_version) {
+                    let n = result
+                        .switched_shunts
+                        .iter()
+                        .filter(|existing| existing.i == ss.i)
+                        .count()
+                        + 1;
+                    ss.shunt_id = format!("{}_shunt_{}", ss.i, n).into_boxed_str();
                     result.switched_shunts.push(ss);
                 }
             }

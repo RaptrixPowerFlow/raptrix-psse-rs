@@ -8,7 +8,7 @@
 use arrow::array::{Array, BooleanArray, Float64Array, Int32Array, StringArray};
 use raptrix_psse_rs::models::{BusType, DcConverter, Network};
 use raptrix_psse_rs::parser::parse_raw;
-use raptrix_psse_rs::validation::{run_mmwg_checks, Severity};
+use raptrix_psse_rs::validation::{Severity, run_mmwg_checks};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -460,11 +460,10 @@ fn worked_lcc_line_round_trips_as_v0144() {
     .expect("write rpf");
 
     let meta = raptrix_cim_arrow::rpf_file_metadata(&out_path).expect("metadata");
-    assert_eq!(meta.get("rpf_version").map(String::as_str), Some("v0.14.6"));
-    assert_eq!(
-        meta.get("raptrix.features.dc_converters")
-            .map(String::as_str),
-        Some("true")
+    assert_eq!(meta.get("rpf_version").map(String::as_str), Some("v0.14.7"));
+    assert!(
+        !meta.contains_key("raptrix.features.dc_converters"),
+        "dc_converters is required table #19 with no feature flag"
     );
 
     let tables = raptrix_cim_arrow::read_rpf_tables(&out_path).expect("read");
@@ -777,10 +776,8 @@ Q
     );
     assert!(checks.contains(&"MMWG-7.3.5/gen-on-isolated-bus"));
     assert!(checks.contains(&"MMWG-7.3.5/ireg-target-isolated"));
-    assert!(report
-        .issues
-        .iter()
-        .any(|issue| issue.check == "MMWG-7.3.3/infeasible-published-flow"
-            && issue.severity == Severity::Error
-            && issue.message.contains("1-2")));
+    assert!(report.issues.iter().any(|issue| issue.check
+        == "MMWG-7.3.3/infeasible-published-flow"
+        && issue.severity == Severity::Error
+        && issue.message.contains("1-2")));
 }

@@ -174,7 +174,7 @@ To use a release binary, extract the archive and run:
 
 ## Build From Source
 
-Rust 1.97.1+ is required.
+Rust 1.99.1 is required.
 
 ```bash
 git clone https://github.com/RaptrixPowerFlow/raptrix-cim-rs.git
