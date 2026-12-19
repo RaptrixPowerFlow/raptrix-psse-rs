@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.8.1] - 2026-12-19
+
+### RPF v0.14.7 (raptrix-cim-arrow 0.8.1)
+
+- Treat already-offline generators (`stat == 0`) and loads (`status == 0`) in `.con` contingency actions as benign no-ops (`ActionOutcome::Drop`) with trimmed ID matching, preserving sibling branch actions in multi-element contingencies while still flagging missing equipment (`NoMachine`/`NoLoad`).
+- Expose `write_network_to_rpf_with_options` so callers with an already-parsed `models::Network` can export `.rpf` without parsing `.raw` twice.
+- Bump `raptrix-cim-arrow` to `v0.8.1` (active-island case-health grading).
+
 ## [0.8.0] - 2026-12-14
 
 ### RPF v0.14.7 (raptrix-cim-arrow 0.8.0)

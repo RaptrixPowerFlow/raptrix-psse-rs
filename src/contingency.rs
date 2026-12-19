@@ -376,9 +376,7 @@ fn resolve_action(action: &Action, network: &Network, index: &EquipmentIndex) ->
                 }),
                 [] => {
                     let offline_exists = network.loads.iter().any(|load| {
-                        load.status == 0
-                            && load.i == *bus
-                            && load.id.as_ref().trim() == id_trimmed
+                        load.status == 0 && load.i == *bus && load.id.as_ref().trim() == id_trimmed
                     });
                     if offline_exists {
                         ActionOutcome::Drop
