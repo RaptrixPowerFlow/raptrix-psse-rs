@@ -320,42 +320,72 @@ fn resolve_action(action: &Action, network: &Network, index: &EquipmentIndex) ->
             Err(fault) => ActionOutcome::Fault(fault),
         },
         Action::Machine { bus, id } => {
-            let matches = network
+            let id_trimmed = id.trim();
+            let online_matches = network
                 .generators
                 .iter()
                 .filter(|machine| {
-                    machine.stat != 0 && machine.i == *bus && machine.id.as_ref() == id
+                    machine.stat != 0
+                        && machine.i == *bus
+                        && machine.id.as_ref().trim() == id_trimmed
                 })
                 .count();
-            match matches {
+            match online_matches {
                 1 => ActionOutcome::Keep(ContingencyElementRow {
                     element_type: "gen_trip".to_string(),
                     bus_id: i32::try_from(*bus).ok(),
-                    gen_id: Some(id.clone()),
+                    gen_id: Some(id_trimmed.to_string()),
                     status_change: true,
                     ..ContingencyElementRow::default()
                 }),
-                0 => ActionOutcome::Fault(ActionFault::NoMachine),
+                0 => {
+                    // An already-offline generator in the operating point is a benign no-op,
+                    // not a missing-machine error that should discard sibling branch actions.
+                    let offline_exists = network.generators.iter().any(|machine| {
+                        machine.stat == 0
+                            && machine.i == *bus
+                            && machine.id.as_ref().trim() == id_trimmed
+                    });
+                    if offline_exists {
+                        ActionOutcome::Drop
+                    } else {
+                        ActionOutcome::Fault(ActionFault::NoMachine)
+                    }
+                }
                 _ => ActionOutcome::Fault(ActionFault::Ambiguous),
             }
         }
         Action::Load { bus, id } => {
+            let id_trimmed = id.trim();
             let loads: Vec<_> = network
                 .loads
                 .iter()
-                .filter(|load| load.status != 0 && load.i == *bus && load.id.as_ref() == id)
+                .filter(|load| {
+                    load.status != 0 && load.i == *bus && load.id.as_ref().trim() == id_trimmed
+                })
                 .collect();
             match loads.as_slice() {
                 [load] if load.pl.abs() < 1.0e-6 => ActionOutcome::Drop,
                 [load] => ActionOutcome::Keep(ContingencyElementRow {
                     element_type: "load_shed".to_string(),
                     bus_id: i32::try_from(*bus).ok(),
-                    load_id: Some(load.id.to_string()),
+                    load_id: Some(load.id.trim().to_string()),
                     amount_mw: Some(load.pl),
                     status_change: true,
                     ..ContingencyElementRow::default()
                 }),
-                [] => ActionOutcome::Fault(ActionFault::NoLoad),
+                [] => {
+                    let offline_exists = network.loads.iter().any(|load| {
+                        load.status == 0
+                            && load.i == *bus
+                            && load.id.as_ref().trim() == id_trimmed
+                    });
+                    if offline_exists {
+                        ActionOutcome::Drop
+                    } else {
+                        ActionOutcome::Fault(ActionFault::NoLoad)
+                    }
+                }
                 _ => ActionOutcome::Fault(ActionFault::Ambiguous),
             }
         }
@@ -701,5 +731,46 @@ END
         assert!(!rows[7].elements[0].status_change);
         assert!(rows.iter().all(|row| row.tpl_category.is_none()));
         assert!(rows.iter().all(|row| row.reserved.is_none()));
+    }
+
+    #[test]
+    fn offline_machine_and_load_are_benign_noops_preserving_sibling_actions() {
+        let mut n = net();
+        n.generators.push(Generator {
+            i: 1,
+            id: "2".into(),
+            stat: 0,
+            ..Generator::default()
+        });
+        n.loads.push(Load {
+            i: 2,
+            id: "3".into(),
+            status: 0,
+            pl: 25.0,
+            ..Load::default()
+        });
+        let text = r#"
+CONTINGENCY 'OFFLINE_GEN_ONLY'
+ REMOVE UNIT ' 2' FROM BUS 1
+END
+CONTINGENCY 'MULTI_WITH_OFFLINE_GEN_AND_LOAD'
+ DISCONNECT BRANCH FROM BUS 2 TO BUS 3 CKT 1
+ REMOVE UNIT '2' FROM BUS 1
+ REMOVE LOAD '3' FROM BUS 2
+END
+CONTINGENCY 'TRULY_MISSING_GEN'
+ DISCONNECT BRANCH FROM BUS 2 TO BUS 3 CKT 1
+ REMOVE UNIT '9' FROM BUS 1
+END
+"#;
+        let (rows, stats) = import_contingencies(text, &n);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].contingency_id, "MULTI_WITH_OFFLINE_GEN_AND_LOAD");
+        assert_eq!(rows[0].elements.len(), 1);
+        assert_eq!(rows[0].elements[0].element_type, "branch_outage");
+        assert_eq!(stats.emitted, 1);
+        assert_eq!(stats.empty, 1);
+        assert_eq!(stats.unresolved, 1);
+        assert_eq!(stats.no_machine, 1);
     }
 }

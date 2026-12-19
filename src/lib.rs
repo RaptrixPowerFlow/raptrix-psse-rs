@@ -215,30 +215,40 @@ pub fn write_psse_to_rpf_with_options(
     output: &str,
     options: &ExportOptions,
 ) -> Result<()> {
+    let mut network = parser::parse_raw(std::path::Path::new(raw_path))
+        .with_context(|| format!("failed to parse RAW file: {raw_path}"))?;
+    write_network_to_rpf_with_options(&mut network, dyr_path, output, options)
+}
+
+/// Write an already-parsed PSS/E [`models::Network`] to a Raptrix PowerFlow Interchange
+/// `.rpf` file using explicit export options (avoids parsing the `.raw` file twice).
+pub fn write_network_to_rpf_with_options(
+    network: &mut models::Network,
+    dyr_path: Option<&str>,
+    output: &str,
+    options: &ExportOptions,
+) -> Result<()> {
     if !options.scenario_context_rows.is_empty() {
         anyhow::bail!(
             "scenario_context_rows is non-empty, but optional `scenario_context` root emission is unsupported in this build's Arrow IPC path. Omit scenario_context_rows for standard PSS/E exports."
         );
     }
 
-    let mut network = parser::parse_raw(std::path::Path::new(raw_path))
-        .with_context(|| format!("failed to parse RAW file: {raw_path}"))?;
-
     if let Some(dyr) = dyr_path {
         network.dyr_models = parser::parse_dyr_records(std::path::Path::new(dyr))
             .with_context(|| format!("failed to parse DYR file: {dyr}"))?;
-        resolve_repca_branch_ids(&mut network);
+        resolve_repca_branch_ids(network);
         network.dyr_generators = parser::extract_dyr_generators(&network.dyr_models);
     }
 
-    emit_fast_diagnostics(&network, dyr_path);
-    enforce_deterministic_slack(&mut network);
+    emit_fast_diagnostics(network, dyr_path);
+    enforce_deterministic_slack(network);
 
-    derive_switched_shunt_banks(&mut network);
-    let ibr_subtype_by_gen = compute_ibr_subtype_by_generator(&network);
+    derive_switched_shunt_banks(network);
+    let ibr_subtype_by_gen = compute_ibr_subtype_by_generator(network);
 
-    let star_leg_mrid_lookup = build_star_leg_mrid_lookup(&network);
-    normalize_transformer_representation(&mut network, options.transformer_representation_mode)?;
+    let star_leg_mrid_lookup = build_star_leg_mrid_lookup(network);
+    normalize_transformer_representation(network, options.transformer_representation_mode)?;
 
     // Build a (bus_id, machine_id) → DyrGeneratorData lookup for the generators table.
     let dyr_lookup: HashMap<(u32, String), &models::DyrGeneratorData> = network
